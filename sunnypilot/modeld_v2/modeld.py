@@ -43,6 +43,7 @@ from openpilot.sunnypilot.modeld_v2.constants import Plan
 from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants
 from openpilot.sunnypilot.modeld_v2.camera_offset_helper import CameraOffsetHelper
 from openpilot.sunnypilot.modeld_v2.light_frame import get_light_warp_matrix
+from openpilot.sunnypilot.modeld_v2.yielding_vipc import YieldingVipc
 
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
@@ -609,6 +610,10 @@ def main(demo=False):
   vipc_client_main_stream = VisionStreamType.VISION_STREAM_WIDE_ROAD if main_wide_camera else VisionStreamType.VISION_STREAM_ROAD
   vipc_client_main = VisionIpcClient("camerad", vipc_client_main_stream, True)
   vipc_client_extra = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_WIDE_ROAD, False)
+  if os.path.exists('/data/jetlink_lan_ahead'):
+    # jetlink early warp over the LAN cable: msgq's recv keeps the GIL while it waits for a frame,
+    # which stalls jetlink's early-warp thread until the publish. Wait in short steps instead.
+    vipc_client_main, vipc_client_extra = YieldingVipc(vipc_client_main), YieldingVipc(vipc_client_extra)
   cloudlog.warning(f"vision stream set up, main_wide_camera: {main_wide_camera}, use_extra_client: {use_extra_client}")
 
   while not vipc_client_main.connect(False):

@@ -155,10 +155,50 @@ def dial_configured() -> str | None:
     return None
 
 
+# STRICT_FILE present: a dialed link (LAN cable to the phone) runs by upstream
+# jetlink's own rules, as over the USB cable: the strict hold limits
+# (model_state.strict), INFERENCE_TIMEOUT and no pipelining. Read when a large
+# model is built and when a link is dialed
+STRICT_FILE = Path('/data/jetlink_strict')
+
+
+def strict() -> bool:
+  try:
+    return STRICT_FILE.exists()
+  except OSError:
+    return False
+
+
+# How far into a frame a large model on a dialed link waits for the frame's own
+# reply before it publishes the previous output again, in place of
+# model_state.HOLD_FRAME: a whole number of ms, HOLD_MS_EMPTY when the file is
+# empty. Read when a large model is built (lan.built)
+HOLD_FILE = Path('/data/jetlink_hold_ms')
+HOLD_MS_EMPTY = 36
+HOLD_MS_RANGE = (20, 46)
+
+
+def hold_ms(log) -> int | None:
+  """What HOLD_FILE says, or None for the default: without the file, or, with
+  a warning, when it says nothing that can be used."""
+  try:
+    if not HOLD_FILE.exists():
+      return None
+    text = HOLD_FILE.read_text().strip()
+    value = int(text) if text else HOLD_MS_EMPTY
+    if HOLD_MS_RANGE[0] <= value <= HOLD_MS_RANGE[1]:
+      return value
+    why = f'{value} is not {HOLD_MS_RANGE[0]} to {HOLD_MS_RANGE[1]}'
+  except (OSError, ValueError) as e:   # UnicodeDecodeError is a ValueError
+    why = f'{type(e).__name__}: {e}'
+  log.warning("jetlink: %s is not used (%s), the hold stays at its default", HOLD_FILE, why)
+  return None
+
+
 def pipelined() -> bool:
   """Pipelined over Wi-Fi unless PIPELINE_OFF_FILE is there."""
   try:
-    return not PIPELINE_OFF_FILE.exists()
+    return not PIPELINE_OFF_FILE.exists() and not strict()
   except OSError:
     return True
 

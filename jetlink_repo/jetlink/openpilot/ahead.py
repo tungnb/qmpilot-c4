@@ -107,6 +107,18 @@ REREAD_GIVE_UP = 8
 # later with the host than a frame made by lookup
 LEARN_PASSES = 5
 LEARN_CLEAR_NS = 3_000_000
+# With this file there, a frame sent ahead has its rows read again when modeld
+# brings it, before it is used and not after: one whose rows changed goes
+# whole, so no model sees it, and the frames after it are read a little later
+# past their rows. Without the file one such frame is used and ends the early
+# work for the drive. One in 3485 was seen on a comma four (rows 240-568).
+CHECK_FIRST_FILE = '/data/jetlink_ahead_check_first'
+# this many such frames within REPORT_EVERY and the sensor is not trusted
+# again, as without the file
+ROWS_CHANGED_GIVE_UP = 3
+# what each adds to the margin, and the most they add together
+ROWS_CHANGED_MARGIN_NS = 100_000
+ROWS_CHANGED_MARGIN_MAX_NS = 500_000
 
 
 def _mid(times, per: float = 1e6, places: int = 2) -> float:
@@ -480,6 +492,13 @@ class _Ahead:
     self._check = None                     # the last frame used early, for the thread to read again
     self._stop = False
     self._off: str | None = _distrusted.get(self._sensor)
+    # rows are read again before a frame is used (CHECK_FIRST_FILE): how many
+    # had changed, at which frames of late, and the frame loop's time for a look
+    self._check_first = os.path.exists(CHECK_FIRST_FILE)
+    self._margin_max = margin_ns + ROWS_CHANGED_MARGIN_MAX_NS
+    self.rows_changed = 0
+    self._changed_at: list[int] = []
+    self._checked: list[int] = []
     # the newest frame id the frame loop has taken up: nothing early is made
     # for it or any before it, so the loop has the warp to itself until plan()
     self._passed = 0
@@ -500,7 +519,7 @@ class _Ahead:
     # how long before the frame loop came for a frame it was done; this and
     # whatever else a subclass times start over at each report
     self._lead: list[int] = []
-    self._since_report: list[list] = [self._lead, *self._frames.values()]
+    self._since_report: list[list] = [self._lead, self._checked, *self._frames.values()]
     self._thread = threading.Thread(target=self._run, name=self._thread_name, daemon=True)
 
   def _start(self) -> None:
@@ -526,6 +545,8 @@ class _Ahead:
       if self._off is not None:
         return None
       why = self._mismatch(early, bufs, frame_id) or self._stale(early, transforms)
+      if why is None and self._check_first:
+        why = self._changed(early)
       if why is not None:
         self.missed += 1
         self.reasons[why] = self.reasons.get(why, 0) + 1
@@ -535,8 +556,32 @@ class _Ahead:
       self.used += 1
       self.outcome = 'ahead'
       self._lead.append(now() - early.done_at)
-      self._check = early
+      # already read again, just now
+      self._check = None if self._check_first else early
       return early
+
+  def _changed(self, early) -> str | None:
+    """The frame is published: are the rows `early` was made from still what
+    was read? 'rows changed' if not, and the frame goes whole. The next ones
+    wait longer for their rows; too many in a minute and nothing goes ahead
+    again, for this modeld. On the frame loop, under the lock."""
+    started = now()
+    try:
+      self._recheck_rows(early)
+    except RowsChanged as error:
+      frame = self.used + self.missed
+      self.rows_changed += 1
+      self._changed_at = [at for at in self._changed_at if frame - at < REPORT_EVERY] + [frame]
+      if len(self._changed_at) >= ROWS_CHANGED_GIVE_UP:
+        self._off = _distrusted[self._sensor] = f'RowsChanged: {error} ({len(self._changed_at)} such frames in a minute)'
+        self._log.warning("jetlink: %s: %s", self._stopped, self._off)
+      else:
+        self.margin = min(self.margin + ROWS_CHANGED_MARGIN_NS, self._margin_max)
+        self._log.warning("jetlink: %s; it goes whole, and the next are read %.1f ms after their rows are due", error, self.margin / 1e6)
+      return 'rows changed'
+    finally:
+      self._checked.append(now() - started)
+    return None
 
   def timed(self, host_us: int, loop_ns: int) -> None:
     """The frame take() was last asked for is answered: the host's time for
@@ -596,6 +641,11 @@ class _Ahead:
            'timing': None if self.timing is None else (self.timing.row0, self.timing.line)}
     if self._lead:
       out['done_before_publish_ms'] = _mid(self._lead)
+    if self._check_first:
+      # frames whose rows had changed when modeld brought them (none was used), and the frame loop's ms for a look
+      out['rows_changed'] = self.rows_changed
+      if self._checked:
+        out['check_first_ms'] = _mid(self._checked)
     frames = {}
     for outcome, pairs in self._frames.items():
       pairs = list(pairs)   # a copy: the frame loop appends as this thread reads

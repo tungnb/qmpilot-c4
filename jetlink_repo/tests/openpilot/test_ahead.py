@@ -543,6 +543,102 @@ def test_rows_that_change_after_they_were_read_turn_it_off(rig):
   assert rig.ahead.take(rig.bufs(n + 1), rig.transforms, n + 2) is None
 
 
+@pytest.fixture
+def first(monkeypatch, tmp_path):
+  """A rig that reads a frame's rows again before it is used (CHECK_FIRST_FILE)."""
+  switch = tmp_path / 'jetlink_ahead_check_first'
+  switch.touch()
+  monkeypatch.setattr(ahead, 'CHECK_FIRST_FILE', str(switch))
+  r = Rig(monkeypatch)
+  yield r
+  r.close()
+
+
+def _spoil(rig, n):
+  """The ISP writes a row of frame n's crop after it was read."""
+  row = rig.cameras.main.sample_rows[rig.cameras.main.sample_rows >= 10][0]
+  rig.vision[0].memory[n % BUFFERS][row * STRIDE:(row + 1) * STRIDE] = bytes([n % 250 + 1]) * STRIDE
+
+
+def test_without_the_file_nothing_is_read_again_before_use(rig):
+  assert not rig.ahead._check_first
+  rig.learn()
+  n = BUFFERS
+  _spoil(rig, n)
+  rig.publish(n)
+  # used, as it always was: the look comes after
+  assert rig.ahead.take(rig.bufs(n), rig.transforms, n + 1) is not None
+  assert 'rows_changed' not in rig.ahead.summary()
+
+
+def test_a_frame_whose_rows_changed_is_not_used_and_the_next_one_is(first):
+  rig = first
+  rig.learn()
+  n = BUFFERS
+  margin = rig.ahead.margin
+  _spoil(rig, n)
+  rig.publish(n)
+  assert rig.ahead.take(rig.bufs(n), rig.transforms, n + 1) is None
+  # the host has an image of it: the frame goes whole on top of that
+  assert rig.ahead.outcome == 'replaced'
+  assert rig.ahead.off() is None
+  summary = rig.ahead.summary()
+  assert summary['rows_changed'] == 1 and summary['reasons'] == {'nothing early': BUFFERS, 'rows changed': 1}
+  assert 'check_first_ms' in summary
+  # the next frames wait a little longer for their rows, and go ahead
+  assert rig.ahead.margin == margin + ahead.ROWS_CHANGED_MARGIN_NS
+  rig.ahead.plan(rig.transforms, n + 2)
+  rig.settle()
+  assert rig.clock.t == TIMING.landed(rig.sof(n + 1), BOTTOM) + rig.ahead.margin
+  rig.publish(n + 1)
+  early = rig.ahead.take(rig.bufs(n + 1), rig.transforms, n + 2)
+  assert early is not None and rig.ahead.outcome == 'ahead'
+  # nothing is left for the thread to read again
+  assert rig.ahead._check is None
+  assert ahead._distrusted == {}
+
+
+def test_a_good_frame_is_used_with_the_file_there(first):
+  rig = first
+  rig.learn()
+  for n in range(BUFFERS, BUFFERS + 6):
+    assert rig.frame(n) is not None
+  assert rig.ahead.summary()['rows_changed'] == 0 and rig.ahead.off() is None
+
+
+def test_rows_that_keep_changing_turn_it_off_for_the_next_join_too(first):
+  rig = first
+  rig.learn()
+  n = BUFFERS
+  for k in range(ahead.ROWS_CHANGED_GIVE_UP):
+    assert rig.ahead.off() is None
+    _spoil(rig, n + k)
+    assert rig.frame(n + k) is None
+  why = rig.ahead.off()
+  assert 'changed after they were read' in why and 'in a minute' in why
+  assert ahead._distrusted == {rig.ahead._sensor: why}
+  # none was used, and nothing goes ahead from here
+  assert rig.ahead.summary()['used'] == 0
+  assert rig.frame(n + ahead.ROWS_CHANGED_GIVE_UP) is None
+
+
+def test_rows_that_change_now_and_then_never_turn_it_off(first, monkeypatch):
+  rig = first
+  monkeypatch.setattr(ahead, 'REPORT_EVERY', 4)
+  rig.learn()
+  n, changed = BUFFERS, 0
+  for k in range(40):
+    if k % 5 == 0:
+      _spoil(rig, n + k)
+      changed += 1
+      assert rig.frame(n + k) is None
+    else:
+      assert rig.frame(n + k) is not None
+  assert rig.ahead.off() is None and rig.ahead.rows_changed == changed
+  # the margin grows to its most and no further
+  assert rig.ahead.margin == ahead.WARP_MARGIN_NS + ahead.ROWS_CHANGED_MARGIN_MAX_NS
+
+
 def test_a_camera_whose_rows_changed_is_not_trusted_by_the_next_join_either(rig):
   # the early warp is made anew at every join, over the same cameras: what
   # one found out about them, the next must not have to find out again

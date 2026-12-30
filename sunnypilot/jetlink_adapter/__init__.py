@@ -129,6 +129,26 @@ def adapter_class():
       camera = _os_fisheye if HARDWARE.get_device_type() == "mici" else _ar_ox_fisheye
       return camera.width, camera.height, *MEDMODEL_INPUT_SIZE
 
+    def camera_clients(self):
+      """VisionIPC clients of jetlink's own for the early warp, (main, extra)
+      as modeld_v2 pairs them, connected and conflating; None for none."""
+      import time
+      from msgq.visionipc import VisionIpcClient, VisionStreamType
+      available = VisionIpcClient.available_streams('camerad', False)
+      if not available:
+        return None
+      kinds = [VisionStreamType.VISION_STREAM_WIDE_ROAD]
+      if VisionStreamType.VISION_STREAM_ROAD in available:
+        kinds.insert(0, VisionStreamType.VISION_STREAM_ROAD)
+      clients = [VisionIpcClient('camerad', kind, True) for kind in kinds]
+      end = time.monotonic() + 5.0
+      for client in clients:
+        while not client.connect(False):
+          if time.monotonic() > end:
+            return None
+          time.sleep(0.05)
+      return clients[0], clients[-1]
+
     def warp_path(self, cam_w: int, cam_h: int, model_w: int, model_h: int) -> Path:
       return warp_path(cam_w, cam_h, model_w, model_h)
 

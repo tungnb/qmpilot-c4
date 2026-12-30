@@ -215,6 +215,8 @@ class JetlinkModelState:
   """
 
   prev_desire: np.ndarray  # for tracking the rising edge of the pulse
+  # this model's own hold (s) in place of HOLD_FRAME (lan.built); None is HOLD_FRAME
+  hold_frame: float | None = None
 
   def __init__(self, client, spec, warp, *, face, log, event, ahead=None, rules: HoldRules | None = None,
                pipeline: bool = False):
@@ -448,7 +450,7 @@ class JetlinkModelState:
     else:
       if self._can_hold:
         hold = self._hold_left(frame)
-      elif unused and HOLD_FRAME:
+      elif unused and self._hold:
         hold = max(0.0, self._hold_left(frame))
       else:
         hold = None
@@ -531,12 +533,15 @@ class JetlinkModelState:
   @property
   def _can_hold(self) -> bool:
     """Is there an output to publish again instead of waiting (HOLD_FRAME)?"""
-    return bool(HOLD_FRAME) and self.client.last_output is not None
+    return bool(self._hold) and self.client.last_output is not None
 
-  @staticmethod
-  def _hold_left(frame) -> float:
+  @property
+  def _hold(self) -> float | None:
+    return HOLD_FRAME if self.hold_frame is None else self.hold_frame
+
+  def _hold_left(self, frame) -> float:
     """What is left of the hold for `frame`, from its warp's start."""
-    return HOLD_FRAME - (time.perf_counter() - frame.t0)
+    return self._hold - (time.perf_counter() - frame.t0)
 
   def _plan_age(self, held: bool) -> int | None:
     """How many frames old the plan this frame publishes is: 0 on time, None

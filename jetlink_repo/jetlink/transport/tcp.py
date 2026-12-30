@@ -18,6 +18,7 @@ instead (use_datagrams, protocol.DATAGRAM_MAGIC); everything else stays here.
 from __future__ import annotations
 
 import logging
+import os
 import socket
 from collections.abc import Iterator
 
@@ -30,6 +31,9 @@ DEFAULT_PORT = 5599
 # The comma's end of the USB network link a phone dials (jetlink-root.sh gadget --ios).
 # A connection whose local address is this one is a cable, not a LAN.
 CABLE_ADDRESS = '192.168.60.1'
+# a wired LAN that counts as a cable for frame datagrams (on_the_lan_cable)
+LAN_CABLE_NETWORK = '192.168.61.'
+LAN_AHEAD_FILE = '/data/jetlink_lan_ahead'
 # frames that may be unanswered over Wi-Fi or a LAN (TcpTransport.max_in_flight)
 MAX_IN_FLIGHT = 2
 
@@ -54,6 +58,17 @@ class TcpTransport(StreamTransport):
     except OSError:
       return False
 
+  def on_the_lan_cable(self) -> bool:
+    """A wired LAN of the comma's and the phone's own (LAN_CABLE_NETWORK, both
+    ends on it) with LAN_AHEAD_FILE there: one hop of wire as the USB cable is,
+    so the phone's offer of frame datagrams is taken, and with it the early
+    warp (joining). Without the file a dialed link is what it was."""
+    try:
+      ends = (self.sock.getsockname()[0], self.sock.getpeername()[0])
+      return all(end.startswith(LAN_CABLE_NETWORK) for end in ends) and os.path.exists(LAN_AHEAD_FILE)
+    except OSError:
+      return False
+
   def link_info(self) -> dict:
     return usb_link_info('cable', udc_speed()) if self.on_the_cable() else {'kind': 'tcp'}
 
@@ -73,7 +88,7 @@ class TcpTransport(StreamTransport):
     cable a lost datagram has more than a USB link between it and the phone.
     Blocking: the 4 MB send buffer takes a frame whole."""
     self.stop_datagrams()
-    if not self.on_the_cable():
+    if not (self.on_the_cable() or self.on_the_lan_cable()):
       return False
     try:
       udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

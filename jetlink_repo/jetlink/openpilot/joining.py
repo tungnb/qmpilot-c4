@@ -51,6 +51,7 @@ from jetlink import protocol as P
 from jetlink.comma import gadget
 from jetlink.openpilot.interface import WIFI_DIAL
 from jetlink.openpilot import model_state, settings
+from jetlink.openpilot import lan
 from jetlink.openpilot.model_state import JetlinkModelState
 from jetlink.transport.priority import background_thread
 
@@ -463,6 +464,7 @@ class JoiningModelState:
       self._record.set()
       self._log.warning("jetlink: large model joined mid-drive, modelV2.big is now true")
     if big.behind:
+      lan.fell_behind(big, self._over_wifi, self._log)
       # this frame's output is published as it came; its stall is forgiven now
       self._lagging = True
       self._handed_over()
@@ -575,6 +577,7 @@ class JoiningModelState:
                         (t1 - t0) * 1e3, (t2 - t1) * 1e3, (t3 - t2) * 1e3, (t4 - t3) * 1e3,
                         self._frame_drop_ratio * 100)
     if big.behind:
+      lan.fell_behind(big, self._over_wifi, self._log)
       self._let_shadow_go(BEHIND, big.behind)
       return result
     self._shadow_frames += 1
@@ -1013,7 +1016,10 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
       raise
     from jetlink.openpilot import ahead
     # over Wi-Fi no frame goes ahead (TcpTransport.frames_ahead): no cameras, no learning frames
-    cameras = None if link.dial is not None else ahead.prepare(op, warp, parts.log)
+    # ... unless the link is a wired LAN that takes frame datagrams (/data/jetlink_lan_ahead,
+    # TcpTransport.on_the_lan_cable): then as over the cable
+    lan_ahead = link.dial is not None and os.path.exists('/data/jetlink_lan_ahead')
+    cameras = None if link.dial is not None and not lan_ahead else ahead.prepare(op, warp, parts.log)
     ready.update(warp=warp, geometry=geometry, cameras=cameras)
 
   def build(client, spec):
@@ -1021,12 +1027,16 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
     warp = ready.get('warp') if ready.get('geometry') == (img_w * 2, img_h * 2) else None
     if warp is None:
       raise RuntimeError('no prepared warp for the server model geometry')
+    # fell behind unpipelined on this link earlier: from then on as over Wi-Fi (lan.fell_behind)
+    fallback = link.dial is not None and lan.fallen_back()
     # over Wi-Fi a phone's round trip sits at the hold line: its own rules
     state = JetlinkModelState(client, spec, warp, face=face, log=parts.log, event=op.event,
-                              rules=model_state.WIFI if link.dial is not None else None,
-                              pipeline=link.dial is not None and settings.pipelined())
+                              rules=model_state.WIFI if link.dial is not None and (fallback or not settings.strict()) else None,
+                              pipeline=link.dial is not None and (fallback or settings.pipelined()))
     # last: its thread has an owner to stop it from here on
-    state.ahead = _ahead(ready.get('cameras'), client, warp, (img_w * 2, img_h * 2), parts.log)
+    state.ahead = None if fallback else _ahead(ready.get('cameras'), client, warp, (img_w * 2, img_h * 2), parts.log)
+    if link.dial is not None:
+      lan.built(state, ready.get('cameras'), client, parts.log)
     return state
 
   def connect(should_stop=None):

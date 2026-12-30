@@ -13,6 +13,7 @@ from openpilot.common.params import Params
 from opendbc.sunnypilot.car.vinfast.mads import ENABLE as VF_ENABLE, DISABLE as VF_DISABLE, mads_button_action
 from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, read_steering_mode_param, MADS_NO_ACC_MAIN_BUTTON
 from openpilot.sunnypilot.mads.state import StateMachine, GEARS_ALLOW_PAUSED_SILENT
+from openpilot.sunnypilot.mads.vinfast_adas_brake import AdasBrake
 
 State = custom.ModularAssistiveDrivingSystem.ModularAssistiveDrivingSystemState
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -68,6 +69,7 @@ class ModularAssistiveDrivingSystem:
     self.enabled_toggle = self.params.get_bool("Mads")
     self.main_enabled_toggle = self.params.get_bool("MadsMainCruiseAllowed")
     self.steering_mode_on_brake = read_steering_mode_param(self.CP, self.CP_SP, self.params)
+    self.adas_brake = AdasBrake(self.CP.brand, self.steering_mode_on_brake == MadsSteeringModeOnBrake.REMAIN_ACTIVE)
     self.unified_engagement_mode = self.params.get_bool("MadsUnifiedEngagementMode")
     self._main_cruise_sync_pending = True
     # SET+ press that arms MADS, or SET- while ACC is off, must not start OP long on release.
@@ -256,6 +258,10 @@ class ModularAssistiveDrivingSystem:
           if self.events_sp.contains(EventNameSP.lkasEnable):
             self.events_sp.remove(EventNameSP.lkasEnable)
             self.events_sp.add(EventNameSP.pedalPressedAlertOnly)
+
+    # VinFast, Remain Active: after the ADAS button the brake drops steering too.
+    if self.adas_brake.cancels(self.enabled, self.selfdrive.enabled, self.pedal_pressed_non_gas_pressed(CS)):
+      self.events_sp.add(EventNameSP.lkasDisable)
 
     if self.should_silent_lkas_enable(CS):
       if self.state_machine.state == State.paused:

@@ -430,7 +430,7 @@ def open_link(parts, link: Link, should_stop=None):
     # that has never seen this model builds it, 102 to 294 s
     spec = ensure(parts, client, sha256, nbytes, path, progress=parts.progress.report_with_eta,
                   should_stop=should_stop, ref=selected.get('ref'), fetch=standin is None)
-    client.deadline = INFERENCE_TIMEOUT if link.dial is None else WIFI_INFERENCE_TIMEOUT
+    client.deadline = INFERENCE_TIMEOUT if link.dial is None or _strict() else WIFI_INFERENCE_TIMEOUT
     return client, spec
   except EngineMissing as e:
     # neither end has the bytes. Fetching them is a provisioning run's job;
@@ -442,3 +442,8 @@ def open_link(parts, link: Link, should_stop=None):
   except BaseException:
     link.close()
     raise
+
+
+def _strict() -> bool:
+  from jetlink.openpilot.settings import strict
+  return strict()
