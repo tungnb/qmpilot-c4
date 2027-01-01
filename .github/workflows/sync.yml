@@ -1,0 +1,166 @@
+# Giữ nhánh vf-staging-c4 của repo này = qmpilot-vn/openpilot vf-staging-c4 + đúng 1 commit áp qmpilot.patch.
+# Bản vá không khớp hoặc không biên dịch được: KHÔNG đẩy gì, mở issue. Không dùng action bên ngoài nào.
+name: Đồng bộ qmpilot
+
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_sha:
+        description: 'CHỈ ĐỂ THỬ: mã commit qmpilot đầy đủ (40 ký tự). Bỏ trống = mới nhất'
+        default: ''
+      target_branch:
+        description: 'Nhánh đích. Khi thử phải bắt đầu bằng thu-'
+        default: 'vf-staging-c4'
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: https://github.com/qmpilot-vn/openpilot.git
+      UPSTREAM_BRANCH: vf-staging-c4
+      IN_SHA: ${{ inputs.upstream_sha }}
+      TARGET: ${{ inputs.target_branch || 'vf-staging-c4' }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      PYTHONPYCACHEPREFIX: /tmp/pycache
+    steps:
+      - name: Đồng bộ
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          say() { echo "$*"; echo "$*" >> "$GITHUB_STEP_SUMMARY"; }
+
+          # --- chặn lượt thử ghi nhầm vào nhánh C4 đang dùng
+          if [ "$TARGET" = vf-staging-c4 ]; then
+            if [ -n "$IN_SHA" ] || [ "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]; then
+              echo "::error::Lượt thử không được ghi vào vf-staging-c4"; exit 1
+            fi
+            TITLE='Bản vá không áp được lên qmpilot mới, C4 đang giữ bản cũ'
+          else
+            [[ "$TARGET" =~ ^thu-[a-z0-9-]+$ ]] || { echo "::error::Nhánh thử phải có dạng thu-..."; exit 1; }
+            TITLE="[THỬ $TARGET] Bản vá không áp được lên qmpilot mới"
+          fi
+          [[ -z "$IN_SHA" || "$IN_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::upstream_sha không hợp lệ"; exit 1; }
+
+          # ===== CHỖ GẮN THÊM THÔNG BÁO =====
+          # Chạy sau khi issue đã được mở hoặc cập nhật. $1 = new | updated, $2 = link issue, $3 = lý do.
+          # Nội dung đầy đủ nằm ở body.md. Lượt nào còn xung đột cũng gọi, nên chỉ gửi khi $1 = new nếu sợ nhắc lặp.
+          notify_extra() {
+            :
+          }
+          # ==================================
+
+          find_issue() {
+            gh issue list -R "$GITHUB_REPOSITORY" --state open --limit 200 --json number,title,author \
+              | jq -r --arg t "$TITLE" '[.[] | select(.title == $t and (.author.login | test("github-actions")))][0].number // empty'
+          }
+          # $1 = lý do, $2 = file chi tiết. Một issue duy nhất, cập nhật nội dung chứ không mở thêm.
+          report() {
+            local n url kind
+            {
+              echo "$1"
+              echo
+              echo "- Commit qmpilot: \`$SHA\`"
+              echo "- Nhánh đích: \`$TARGET\` (không bị thay đổi, C4 vẫn dùng bản tốt gần nhất)"
+              echo "- Lượt chạy: $RUN_URL"
+              echo
+              echo "Cần sửa \`qmpilot.patch\` trên nhánh \`$GITHUB_REF_NAME\` cho khớp mã mới. Lần đồng bộ thành công kế tiếp sẽ tự đóng issue này."
+              echo
+              echo '~~~~diff'
+              head -c 40000 "$2"
+              echo
+              echo '~~~~'
+            } > body.md
+            n=$(find_issue)
+            if [ -n "$n" ]; then
+              kind=updated
+              url=$(gh issue edit "$n" -R "$GITHUB_REPOSITORY" --body-file body.md)
+              say "Đã cập nhật issue: $url"
+            else
+              kind=new
+              url=$(gh issue create -R "$GITHUB_REPOSITORY" --title "$TITLE" --body-file body.md --assignee "$GITHUB_REPOSITORY_OWNER")
+              say "Đã mở issue mới: $url"
+            fi
+            echo "::warning::$1"
+            notify_extra "$kind" "$url" "$1" || echo "::warning::Gửi thông báo thêm bị lỗi"
+          }
+          close_issue() {
+            local n; n=$(find_issue)
+            [ -z "$n" ] && return 0
+            gh issue close "$n" -R "$GITHUB_REPOSITORY" --comment "Đã đồng bộ thành công với qmpilot \`$SHA\`. $RUN_URL"
+            say "Đã đóng issue #$n"
+          }
+
+          # --- lấy bản vá và so với trạng thái hiện tại (chưa cần tải cả qmpilot)
+          git clone -q --depth 1 -b "$GITHUB_REF_NAME" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" ctl
+          PATCH="$PWD/ctl/qmpilot.patch"
+          PSUM=$(sha256sum "$PATCH" | cut -d' ' -f1)
+          SHA=$IN_SHA
+          [ -n "$SHA" ] || SHA=$(git ls-remote --exit-code "$UPSTREAM" "refs/heads/$UPSTREAM_BRANCH" | cut -f1)
+          OLD=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/heads/$TARGET" | cut -f1)
+          say "qmpilot: $SHA"
+          say "$TARGET hiện tại: ${OLD:-chưa có}"
+          if [ -n "$OLD" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/commits/$OLD" > old.json
+            if jq -e --arg u "$SHA" --arg p "Patch-SHA256: $PSUM" \
+                 '(.parents | length == 1) and .parents[0].sha == $u and (.message | split("\n") | index($p) != null)' old.json > /dev/null; then
+              say "KHÔNG CÓ GÌ MỚI: $TARGET đã là qmpilot mới nhất + bản vá."
+              close_issue
+              exit 0
+            fi
+          fi
+
+          # --- dựng bản mới
+          git clone -q --no-checkout --single-branch -b "$UPSTREAM_BRANCH" "$UPSTREAM" src
+          cd src
+          git checkout -q --detach "$SHA"
+          if ! git apply --check "$PATCH" 2> ../err.txt; then
+            # liệt kê đủ mọi đoạn không khớp, chỉ trong bản tạm này
+            git apply --reject "$PATCH" > /dev/null 2>&1 || true
+            { cat ../err.txt; find . -name '*.rej' -not -path './.git/*' -print0 | sort -z | xargs -0 -r cat; } > ../detail.txt
+            cat ../detail.txt
+            cd ..
+            report "Bản vá không khớp với mã qmpilot mới. Các đoạn không khớp ở dưới." detail.txt
+            exit 0
+          fi
+          git apply --index "$PATCH"
+          mapfile -d '' -t PYFILES < <(git diff --cached --name-only --diff-filter=d -z -- '*.py')
+          if ! python3 -m py_compile "${PYFILES[@]}" 2> ../detail.txt; then
+            cat ../detail.txt
+            cd ..
+            report "Bản vá khớp nhưng mã sau khi vá không biên dịch được." detail.txt
+            exit 0
+          fi
+          say "Đã vá và biên dịch ${#PYFILES[@]} file."
+
+          # ngày commit = ngày của qmpilot: C4 hiện đúng ngày bản gốc, cùng đầu vào cho cùng mã commit
+          export GIT_AUTHOR_NAME='Tung Nguyen' GIT_AUTHOR_EMAIL='5979923+tungnb@users.noreply.github.com'
+          export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+          GIT_AUTHOR_DATE=$(git show -s --format=%cI HEAD); export GIT_AUTHOR_DATE GIT_COMMITTER_DATE="$GIT_AUTHOR_DATE"
+          git commit -q -m "Tối ưu Jetlink trên qmpilot ${SHA:0:7}" -m "Upstream: $SHA
+          Patch-SHA256: $PSUM"
+          NEW=$(git rev-parse HEAD)
+          gh auth setup-git
+          if ! git push --force-with-lease="refs/heads/$TARGET:$OLD" \
+               "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "HEAD:refs/heads/$TARGET" 2> ../detail.txt; then
+            cat ../detail.txt
+            cd ..
+            report "Vá và biên dịch được nhưng GitHub từ chối lệnh đẩy." detail.txt
+            exit 1
+          fi
+          say "ĐÃ CẬP NHẬT $TARGET: ${OLD:-chưa có} -> $NEW"
+          cd ..
+          close_issue

@@ -1,0 +1,196 @@
+diff --git a/jetlink_repo/jetlink/openpilot/joining.py b/jetlink_repo/jetlink/openpilot/joining.py
+index d925a52..5e2cf7e 100644
+--- a/jetlink_repo/jetlink/openpilot/joining.py
++++ b/jetlink_repo/jetlink/openpilot/joining.py
+@@ -1013,7 +1013,10 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
+       raise
+     from jetlink.openpilot import ahead
+     # over Wi-Fi no frame goes ahead (TcpTransport.frames_ahead): no cameras, no learning frames
+-    cameras = None if link.dial is not None else ahead.prepare(op, warp, parts.log)
++    # ... unless the link is a wired LAN that takes frame datagrams (/data/jetlink_lan_ahead,
++    # TcpTransport.on_the_lan_cable): then as over the cable
++    lan_ahead = link.dial is not None and os.path.exists('/data/jetlink_lan_ahead')
++    cameras = None if link.dial is not None and not lan_ahead else ahead.prepare(op, warp, parts.log)
+     ready.update(warp=warp, geometry=geometry, cameras=cameras)
+ 
+   def build(client, spec):
+@@ -1023,7 +1026,7 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
+       raise RuntimeError('no prepared warp for the server model geometry')
+     # over Wi-Fi a phone's round trip sits at the hold line: its own rules
+     state = JetlinkModelState(client, spec, warp, face=face, log=parts.log, event=op.event,
+-                              rules=model_state.WIFI if link.dial is not None else None,
++                              rules=model_state.WIFI if link.dial is not None and not settings.strict() else None,
+                               pipeline=link.dial is not None and settings.pipelined())
+     # last: its thread has an owner to stop it from here on
+     state.ahead = _ahead(ready.get('cameras'), client, warp, (img_w * 2, img_h * 2), parts.log)
+diff --git a/jetlink_repo/jetlink/openpilot/link.py b/jetlink_repo/jetlink/openpilot/link.py
+index 6d2e354..984b991 100644
+--- a/jetlink_repo/jetlink/openpilot/link.py
++++ b/jetlink_repo/jetlink/openpilot/link.py
+@@ -430,7 +430,7 @@ def open_link(parts, link: Link, should_stop=None):
+     # that has never seen this model builds it, 102 to 294 s
+     spec = ensure(parts, client, sha256, nbytes, path, progress=parts.progress.report_with_eta,
+                   should_stop=should_stop, ref=selected.get('ref'), fetch=standin is None)
+-    client.deadline = INFERENCE_TIMEOUT if link.dial is None else WIFI_INFERENCE_TIMEOUT
++    client.deadline = INFERENCE_TIMEOUT if link.dial is None or _strict() else WIFI_INFERENCE_TIMEOUT
+     return client, spec
+   except EngineMissing as e:
+     # neither end has the bytes. Fetching them is a provisioning run's job;
+@@ -442,3 +442,8 @@ def open_link(parts, link: Link, should_stop=None):
+   except BaseException:
+     link.close()
+     raise
++
++
++def _strict() -> bool:
++  from jetlink.openpilot.settings import strict
++  return strict()
+diff --git a/jetlink_repo/jetlink/openpilot/settings.py b/jetlink_repo/jetlink/openpilot/settings.py
+index e8d93f1..acef237 100644
+--- a/jetlink_repo/jetlink/openpilot/settings.py
++++ b/jetlink_repo/jetlink/openpilot/settings.py
+@@ -155,10 +155,24 @@ def dial_configured() -> str | None:
+     return None
+ 
+ 
++# STRICT_FILE present: a dialed link (LAN cable to the phone) runs by upstream
++# jetlink's own rules, as over the USB cable: the strict hold limits
++# (model_state.strict), INFERENCE_TIMEOUT and no pipelining. Read when a large
++# model is built and when a link is dialed
++STRICT_FILE = Path('/data/jetlink_strict')
++
++
++def strict() -> bool:
++  try:
++    return STRICT_FILE.exists()
++  except OSError:
++    return False
++
++
+ def pipelined() -> bool:
+   """Pipelined over Wi-Fi unless PIPELINE_OFF_FILE is there."""
+   try:
+-    return not PIPELINE_OFF_FILE.exists()
++    return not PIPELINE_OFF_FILE.exists() and not strict()
+   except OSError:
+     return True
+ 
+diff --git a/jetlink_repo/jetlink/transport/tcp.py b/jetlink_repo/jetlink/transport/tcp.py
+index 0a07dda..66afa99 100644
+--- a/jetlink_repo/jetlink/transport/tcp.py
++++ b/jetlink_repo/jetlink/transport/tcp.py
+@@ -18,6 +18,7 @@ instead (use_datagrams, protocol.DATAGRAM_MAGIC); everything else stays here.
+ from __future__ import annotations
+ 
+ import logging
++import os
+ import socket
+ from collections.abc import Iterator
+ 
+@@ -30,6 +31,9 @@ DEFAULT_PORT = 5599
+ # The comma's end of the USB network link a phone dials (jetlink-root.sh gadget --ios).
+ # A connection whose local address is this one is a cable, not a LAN.
+ CABLE_ADDRESS = '192.168.60.1'
++# a wired LAN that counts as a cable for frame datagrams (on_the_lan_cable)
++LAN_CABLE_NETWORK = '192.168.61.'
++LAN_AHEAD_FILE = '/data/jetlink_lan_ahead'
+ # frames that may be unanswered over Wi-Fi or a LAN (TcpTransport.max_in_flight)
+ MAX_IN_FLIGHT = 2
+ 
+@@ -54,6 +58,17 @@ class TcpTransport(StreamTransport):
+     except OSError:
+       return False
+ 
++  def on_the_lan_cable(self) -> bool:
++    """A wired LAN of the comma's and the phone's own (LAN_CABLE_NETWORK, both
++    ends on it) with LAN_AHEAD_FILE there: one hop of wire as the USB cable is,
++    so the phone's offer of frame datagrams is taken, and with it the early
++    warp (joining). Without the file a dialed link is what it was."""
++    try:
++      ends = (self.sock.getsockname()[0], self.sock.getpeername()[0])
++      return all(end.startswith(LAN_CABLE_NETWORK) for end in ends) and os.path.exists(LAN_AHEAD_FILE)
++    except OSError:
++      return False
++
+   def link_info(self) -> dict:
+     return usb_link_info('cable', udc_speed()) if self.on_the_cable() else {'kind': 'tcp'}
+ 
+@@ -73,7 +88,7 @@ class TcpTransport(StreamTransport):
+     cable a lost datagram has more than a USB link between it and the phone.
+     Blocking: the 4 MB send buffer takes a frame whole."""
+     self.stop_datagrams()
+-    if not self.on_the_cable():
++    if not (self.on_the_cable() or self.on_the_lan_cable()):
+       return False
+     try:
+       udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+diff --git a/sunnypilot/jetlink_adapter/__init__.py b/sunnypilot/jetlink_adapter/__init__.py
+index cf5ff1b..84e9b85 100644
+--- a/sunnypilot/jetlink_adapter/__init__.py
++++ b/sunnypilot/jetlink_adapter/__init__.py
+@@ -129,6 +129,26 @@ def adapter_class():
+       camera = _os_fisheye if HARDWARE.get_device_type() == "mici" else _ar_ox_fisheye
+       return camera.width, camera.height, *MEDMODEL_INPUT_SIZE
+ 
++    def camera_clients(self):
++      """VisionIPC clients of jetlink's own for the early warp, (main, extra)
++      as modeld_v2 pairs them, connected and conflating; None for none."""
++      import time
++      from msgq.visionipc import VisionIpcClient, VisionStreamType
++      available = VisionIpcClient.available_streams('camerad', False)
++      if not available:
++        return None
++      kinds = [VisionStreamType.VISION_STREAM_WIDE_ROAD]
++      if VisionStreamType.VISION_STREAM_ROAD in available:
++        kinds.insert(0, VisionStreamType.VISION_STREAM_ROAD)
++      clients = [VisionIpcClient('camerad', kind, True) for kind in kinds]
++      end = time.monotonic() + 5.0
++      for client in clients:
++        while not client.connect(False):
++          if time.monotonic() > end:
++            return None
++          time.sleep(0.05)
++      return clients[0], clients[-1]
++
+     def warp_path(self, cam_w: int, cam_h: int, model_w: int, model_h: int) -> Path:
+       return warp_path(cam_w, cam_h, model_w, model_h)
+ 
+diff --git a/sunnypilot/modeld_v2/modeld.py b/sunnypilot/modeld_v2/modeld.py
+index 5aacb3a..b1ddf11 100755
+--- a/sunnypilot/modeld_v2/modeld.py
++++ b/sunnypilot/modeld_v2/modeld.py
+@@ -580,6 +580,23 @@ def _enable_chestnut_realtime() -> None:
+   config_realtime_process(7, 54)
+ 
+ 
++class _YieldingVipc:
++  """A VisionIpcClient whose recv lets other threads run while it waits (see main)."""
++  def __init__(self, client):
++    self._client = client
++
++  def __getattr__(self, name):
++    return getattr(self._client, name)
++
++  def recv(self, timeout_ms=100):
++    end = time.monotonic() + timeout_ms / 1e3
++    while True:
++      buf = self._client.recv(0)
++      if buf is not None or time.monotonic() >= end:
++        return buf
++      time.sleep(0.0005)
++
++
+ def main(demo=False):
+   cloudlog.warning("modeld init")
+ 
+@@ -609,6 +626,10 @@ def main(demo=False):
+   vipc_client_main_stream = VisionStreamType.VISION_STREAM_WIDE_ROAD if main_wide_camera else VisionStreamType.VISION_STREAM_ROAD
+   vipc_client_main = VisionIpcClient("camerad", vipc_client_main_stream, True)
+   vipc_client_extra = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_WIDE_ROAD, False)
++  if os.path.exists('/data/jetlink_lan_ahead'):
++    # jetlink early warp over the LAN cable: msgq's recv keeps the GIL while it waits for a frame,
++    # which stalls jetlink's early-warp thread until the publish. Wait in short steps instead.
++    vipc_client_main, vipc_client_extra = _YieldingVipc(vipc_client_main), _YieldingVipc(vipc_client_extra)
+   cloudlog.warning(f"vision stream set up, main_wide_camera: {main_wide_camera}, use_extra_client: {use_extra_client}")
+ 
+   while not vipc_client_main.connect(False):
