@@ -1,8 +1,32 @@
 diff --git a/jetlink_repo/jetlink/openpilot/joining.py b/jetlink_repo/jetlink/openpilot/joining.py
-index d925a52..5e2cf7e 100644
+index d925a52706f31b699cd055869d4c9b99f44eb81a..6bcdc5329b708f6a68ddc1ca191fd68c4326fc92 100644
 --- a/jetlink_repo/jetlink/openpilot/joining.py
 +++ b/jetlink_repo/jetlink/openpilot/joining.py
-@@ -1013,7 +1013,10 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
+@@ -51,6 +51,7 @@ from jetlink import protocol as P
+ from jetlink.comma import gadget
+ from jetlink.openpilot.interface import WIFI_DIAL
+ from jetlink.openpilot import model_state, settings
++from jetlink.openpilot import lan
+ from jetlink.openpilot.model_state import JetlinkModelState
+ from jetlink.transport.priority import background_thread
+ 
+@@ -463,6 +464,7 @@ class JoiningModelState:
+       self._record.set()
+       self._log.warning("jetlink: large model joined mid-drive, modelV2.big is now true")
+     if big.behind:
++      lan.fell_behind(big, self._over_wifi, self._log)
+       # this frame's output is published as it came; its stall is forgiven now
+       self._lagging = True
+       self._handed_over()
+@@ -575,6 +577,7 @@ class JoiningModelState:
+                         (t1 - t0) * 1e3, (t2 - t1) * 1e3, (t3 - t2) * 1e3, (t4 - t3) * 1e3,
+                         self._frame_drop_ratio * 100)
+     if big.behind:
++      lan.fell_behind(big, self._over_wifi, self._log)
+       self._let_shadow_go(BEHIND, big.behind)
+       return result
+     self._shadow_frames += 1
+@@ -1013,7 +1016,10 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
        raise
      from jetlink.openpilot import ahead
      # over Wi-Fi no frame goes ahead (TcpTransport.frames_ahead): no cameras, no learning frames
@@ -14,17 +38,131 @@ index d925a52..5e2cf7e 100644
      ready.update(warp=warp, geometry=geometry, cameras=cameras)
  
    def build(client, spec):
-@@ -1023,7 +1026,7 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
+@@ -1021,12 +1027,16 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
+     warp = ready.get('warp') if ready.get('geometry') == (img_w * 2, img_h * 2) else None
+     if warp is None:
        raise RuntimeError('no prepared warp for the server model geometry')
++    # fell behind unpipelined on this link earlier: from then on as over Wi-Fi (lan.fell_behind)
++    fallback = link.dial is not None and lan.fallen_back()
      # over Wi-Fi a phone's round trip sits at the hold line: its own rules
      state = JetlinkModelState(client, spec, warp, face=face, log=parts.log, event=op.event,
 -                              rules=model_state.WIFI if link.dial is not None else None,
-+                              rules=model_state.WIFI if link.dial is not None and not settings.strict() else None,
-                               pipeline=link.dial is not None and settings.pipelined())
+-                              pipeline=link.dial is not None and settings.pipelined())
++                              rules=model_state.WIFI if link.dial is not None and (fallback or not settings.strict()) else None,
++                              pipeline=link.dial is not None and (fallback or settings.pipelined()))
      # last: its thread has an owner to stop it from here on
-     state.ahead = _ahead(ready.get('cameras'), client, warp, (img_w * 2, img_h * 2), parts.log)
+-    state.ahead = _ahead(ready.get('cameras'), client, warp, (img_w * 2, img_h * 2), parts.log)
++    state.ahead = None if fallback else _ahead(ready.get('cameras'), client, warp, (img_w * 2, img_h * 2), parts.log)
++    if link.dial is not None:
++      lan.built(state, ready.get('cameras'), client, parts.log)
+     return state
+ 
+   def connect(should_stop=None):
+diff --git a/jetlink_repo/jetlink/openpilot/lan.py b/jetlink_repo/jetlink/openpilot/lan.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d76711f474016485b43c1873d0d8b547147cd536
+--- /dev/null
++++ b/jetlink_repo/jetlink/openpilot/lan.py
+@@ -0,0 +1,97 @@
++"""
++Copyright (c) 2026-, Zeph Leggett.
++
++This file is part of jetlink and is licensed under the MIT License.
++See the LICENSE file in the root directory for more details.
++
++What a large model on a dialed link (a phone over a LAN cable or Wi-Fi) gets
++once it is built: its own hold, where settings.HOLD_FILE gives one, and a line
++in the log saying whether its frames go ahead of camerad's publish. And, with
++FALLBACK_FILE, how it is built once those before it kept falling behind: as
++over Wi-Fi.
++"""
++from __future__ import annotations
++
++from pathlib import Path
++
++from jetlink.openpilot import settings
++
++# present: once unpipelined large models on a dialed link have fallen behind by
++# their held frames FALLBACK_AFTER times, every later one in this modeld is
++# built as upstream builds one over Wi-Fi: pipelined, model_state.WIFI, no early
++# warp. A link gone slow would otherwise have it fall behind again, join after
++# join. Read as one falls behind; without the file it is not counted
++FALLBACK_FILE = Path('/data/jetlink_behind_pipeline')
++# not the first: a single held frame in the proof after a join is one, and the
++# early warp (~14 ms a frame) and a plan a frame fresher are worth another try
++FALLBACK_AFTER = 2
++# how many times so far; never cleared but by reset()
++_behind = 0
++
++
++def fell_behind(big, dialed: bool, log) -> None:
++  """The large model `big` hands back for its held frames (`big.behind`). On
++  the frame loop: a stat and a line, up to FALLBACK_AFTER times."""
++  global _behind
++  if not dialed or fallen_back() or getattr(big, 'pipeline', False):
++    return
++  try:
++    if not FALLBACK_FILE.exists():
++      return
++  except OSError:
++    return
++  _behind += 1
++  if fallen_back():
++    log.warning("jetlink: large model %s, pipelined with no early warp for the rest of this drive", big.behind)
++  else:
++    log.warning("jetlink: large model %s, fell behind %d of the %d times that put the rest of this drive on pipelining with no early warp",
++                big.behind, _behind, FALLBACK_AFTER)
++
++
++def fallen_back() -> bool:
++  return _behind >= FALLBACK_AFTER
++
++
++def reset() -> None:
++  """As a modeld that has just started: for tests."""
++  global _behind
++  _behind = 0
++
++
++def built(state, cameras, client, log) -> None:
++  """`state` was just built on a dialed link, over the `cameras` the join
++  prepared. On a driving frame: light, and nothing here may fail the build."""
++  # pipelined, a frame waits by model_state.PIPELINE_HOLD, which stays
++  ms = None if getattr(state, 'pipeline', False) else settings.hold_ms(log)
++  if ms is not None and ms != settings.HOLD_MS_RANGE[1]:
++    state.hold_frame = ms / 1e3
++    log.warning("jetlink: a frame's own reply is waited for %d ms into the frame (%s)", ms, settings.HOLD_FILE)
++  try:
++    if state.ahead is not None:
++      why = None
++    else:
++      why = 'pipelined after falling behind' if fallen_back() else no_early_warp(cameras, client)
++  except Exception as error:
++    why = f'unknown ({type(error).__name__}: {error})'
++  if why is None:
++    log.warning("jetlink: early warp on for this join")
++  else:
++    log.warning("jetlink: early warp off for this join: %s", why)
++
++
++def no_early_warp(cameras, client) -> str:
++  """Which of joining._ahead's conditions did not hold, asked in its order."""
++  from jetlink.openpilot import ahead
++  if cameras is None:
++    return 'no cameras were prepared when modeld started'
++  if not getattr(client, 'frame_parts', False):
++    return 'the server takes no frames in parts (frame_parts)'
++  t = getattr(client, 't', None)
++  if not getattr(t, 'frames_ahead', False):
++    on_lan = getattr(t, 'on_the_lan_cable', lambda: False)()
++    return ('the link takes no frames ahead (frames_ahead): ' +
++            ('on the LAN cable, but the phone offered no datagrams or their socket failed' if on_lan else
++             'not on the LAN cable, or its switch file is gone'))
++  if (why := ahead._distrusted.get((cameras.main.width, cameras.main.height))) is not None:
++    return f'off for the rest of this drive: {why}'
++  return 'it could not be made, see the warning before this'
 diff --git a/jetlink_repo/jetlink/openpilot/link.py b/jetlink_repo/jetlink/openpilot/link.py
-index 6d2e354..984b991 100644
+index 6d2e3545b27188a7b83979d092c0b12118263b5d..984b991049321380da6c67a18fc4e9e2ac58495d 100644
 --- a/jetlink_repo/jetlink/openpilot/link.py
 +++ b/jetlink_repo/jetlink/openpilot/link.py
 @@ -430,7 +430,7 @@ def open_link(parts, link: Link, should_stop=None):
@@ -45,11 +183,53 @@ index 6d2e354..984b991 100644
 +def _strict() -> bool:
 +  from jetlink.openpilot.settings import strict
 +  return strict()
+diff --git a/jetlink_repo/jetlink/openpilot/model_state.py b/jetlink_repo/jetlink/openpilot/model_state.py
+index f4ff8a7086f902b7c27feba801a8e8a8574a9392..567decb473a4b245699e7d78a53725ac2829dc25 100644
+--- a/jetlink_repo/jetlink/openpilot/model_state.py
++++ b/jetlink_repo/jetlink/openpilot/model_state.py
+@@ -215,6 +215,8 @@ class JetlinkModelState:
+   """
+ 
+   prev_desire: np.ndarray  # for tracking the rising edge of the pulse
++  # this model's own hold (s) in place of HOLD_FRAME (lan.built); None is HOLD_FRAME
++  hold_frame: float | None = None
+ 
+   def __init__(self, client, spec, warp, *, face, log, event, ahead=None, rules: HoldRules | None = None,
+                pipeline: bool = False):
+@@ -448,7 +450,7 @@ class JetlinkModelState:
+     else:
+       if self._can_hold:
+         hold = self._hold_left(frame)
+-      elif unused and HOLD_FRAME:
++      elif unused and self._hold:
+         hold = max(0.0, self._hold_left(frame))
+       else:
+         hold = None
+@@ -531,12 +533,15 @@ class JetlinkModelState:
+   @property
+   def _can_hold(self) -> bool:
+     """Is there an output to publish again instead of waiting (HOLD_FRAME)?"""
+-    return bool(HOLD_FRAME) and self.client.last_output is not None
++    return bool(self._hold) and self.client.last_output is not None
+ 
+-  @staticmethod
+-  def _hold_left(frame) -> float:
++  @property
++  def _hold(self) -> float | None:
++    return HOLD_FRAME if self.hold_frame is None else self.hold_frame
++
++  def _hold_left(self, frame) -> float:
+     """What is left of the hold for `frame`, from its warp's start."""
+-    return HOLD_FRAME - (time.perf_counter() - frame.t0)
++    return self._hold - (time.perf_counter() - frame.t0)
+ 
+   def _plan_age(self, held: bool) -> int | None:
+     """How many frames old the plan this frame publishes is: 0 on time, None
 diff --git a/jetlink_repo/jetlink/openpilot/settings.py b/jetlink_repo/jetlink/openpilot/settings.py
-index e8d93f1..acef237 100644
+index e8d93f1c359670433a6833b7ba34f4d9d4635def..f9f1b65260676fefb93ee296f19f9ca3d60bbc4f 100644
 --- a/jetlink_repo/jetlink/openpilot/settings.py
 +++ b/jetlink_repo/jetlink/openpilot/settings.py
-@@ -155,10 +155,24 @@ def dial_configured() -> str | None:
+@@ -155,10 +155,50 @@ def dial_configured() -> str | None:
      return None
  
  
@@ -67,6 +247,32 @@ index e8d93f1..acef237 100644
 +    return False
 +
 +
++# How far into a frame a large model on a dialed link waits for the frame's own
++# reply before it publishes the previous output again, in place of
++# model_state.HOLD_FRAME: a whole number of ms, HOLD_MS_EMPTY when the file is
++# empty. Read when a large model is built (lan.built)
++HOLD_FILE = Path('/data/jetlink_hold_ms')
++HOLD_MS_EMPTY = 36
++HOLD_MS_RANGE = (20, 46)
++
++
++def hold_ms(log) -> int | None:
++  """What HOLD_FILE says, or None for the default: without the file, or, with
++  a warning, when it says nothing that can be used."""
++  try:
++    if not HOLD_FILE.exists():
++      return None
++    text = HOLD_FILE.read_text().strip()
++    value = int(text) if text else HOLD_MS_EMPTY
++    if HOLD_MS_RANGE[0] <= value <= HOLD_MS_RANGE[1]:
++      return value
++    why = f'{value} is not {HOLD_MS_RANGE[0]} to {HOLD_MS_RANGE[1]}'
++  except (OSError, ValueError) as e:   # UnicodeDecodeError is a ValueError
++    why = f'{type(e).__name__}: {e}'
++  log.warning("jetlink: %s is not used (%s), the hold stays at its default", HOLD_FILE, why)
++  return None
++
++
  def pipelined() -> bool:
    """Pipelined over Wi-Fi unless PIPELINE_OFF_FILE is there."""
    try:
@@ -76,7 +282,7 @@ index e8d93f1..acef237 100644
      return True
  
 diff --git a/jetlink_repo/jetlink/transport/tcp.py b/jetlink_repo/jetlink/transport/tcp.py
-index 0a07dda..66afa99 100644
+index 0a07dda988c66130f25e5f0c1635bdad233449ab..66afa99e01640e8b8b2339e72731905374254c3b 100644
 --- a/jetlink_repo/jetlink/transport/tcp.py
 +++ b/jetlink_repo/jetlink/transport/tcp.py
 @@ -18,6 +18,7 @@ instead (use_datagrams, protocol.DATAGRAM_MAGIC); everything else stays here.
@@ -124,8 +330,613 @@ index 0a07dda..66afa99 100644
        return False
      try:
        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+diff --git a/jetlink_repo/tests/openpilot/test_lan.py b/jetlink_repo/tests/openpilot/test_lan.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9d3f5d29c466278ecafd06491cf0ff9b2e3577c
+--- /dev/null
++++ b/jetlink_repo/tests/openpilot/test_lan.py
+@@ -0,0 +1,220 @@
++"""
++Copyright (c) 2026-, Zeph Leggett.
++
++This file is part of jetlink and is licensed under the MIT License.
++See the LICENSE file in the root directory for more details.
++
++A large model on a dialed link: its own hold (settings.HOLD_FILE), and the
++line saying whether its frames go ahead, at the first join and the ones after.
++"""
++from __future__ import annotations
++
++import sys
++import time
++from types import SimpleNamespace
++from unittest import mock
++
++import numpy as np
++import pytest
++
++from jetlink.openpilot import ahead, joining, lan, link, model_state, settings, warp
++from tests.openpilot import fakes
++from tests.openpilot.test_ahead import BUFFERS, TIMING, Rig
++from tests.openpilot.test_model_state import STATEFUL, FakeClient, FakeWarp, ModelStateTest, spec_for
++
++
++@pytest.fixture
++def hold_file(tmp_path, monkeypatch):
++  path = tmp_path / 'jetlink_hold_ms'
++  monkeypatch.setattr(settings, 'HOLD_FILE', path)
++  return path
++
++
++# -- the hold --------------------------------------------------------------------
++
++@pytest.mark.parametrize('text, ms', [(None, None), ('', 36), ('\n', 36), ('20', 20), ('40\n', 40), ('46', 46)])
++def test_the_file_says_the_hold(hold_file, text, ms):
++  log = fakes.RecordingLog()
++  if text is not None:
++    hold_file.write_text(text)
++  assert settings.hold_ms(log) == ms
++  assert log.lines() == []
++
++
++@pytest.mark.parametrize('content', [b'19', b'47', b'-36', b'0', b'36.5', b'fast', b'36 ms', b'\xff\xfe'])
++def test_anything_else_is_the_default_and_said_once(hold_file, content):
++  log = fakes.RecordingLog()
++  hold_file.write_bytes(content)
++  assert settings.hold_ms(log) is None
++  assert len(log.lines('warning')) == 1
++
++
++def test_a_file_that_cannot_be_read_is_the_default(hold_file):
++  log = fakes.RecordingLog()
++  hold_file.mkdir()
++  assert settings.hold_ms(log) is None
++  assert len(log.lines('warning')) == 1
++
++
++class TimedClient(FakeClient):
++  """Replies that come `reply_at` s into the frame, on a clock of the test's
++  that infer_end moves: a reply past the hold is a held frame."""
++
++  def __init__(self, clock):
++    super().__init__()
++    self.clock, self.began = clock, 0.0
++    self.reply_at = 0.0
++
++  def infer_begin(self, *args, **kwargs):
++    self.began = self.clock.t
++    return super().infer_begin(*args, **kwargs)
++
++  def infer_end(self, seq, hold=None):
++    back = self.began + self.reply_at - self.clock.t
++    self.late = {seq} if hold is not None and back > hold else set()
++    self.clock.t += back if hold is None else min(back, hold)
++    return super().infer_end(seq, hold)
++
++
++def timed_state(monkeypatch, pipeline=False):
++  clock = SimpleNamespace(t=100.0)
++  monkeypatch.setattr(model_state.time, 'perf_counter', lambda: clock.t)
++  client, spec = TimedClient(clock), spec_for(STATEFUL)
++  log = fakes.RecordingLog()
++  state = model_state.JetlinkModelState(client, spec, FakeWarp(np.zeros(np.prod(spec.warped_shape), np.uint8)), face=fakes.FACE,
++                                        log=log, event=lambda name, **fields: None, pipeline=pipeline)
++  return state, client, log
++
++
++@pytest.mark.parametrize('text, reply_ms, held', [(None, 40, False), (None, 47, True), ('', 35, False), ('', 37, True),
++                                                  ('30', 29, False), ('30', 31, True), ('99', 40, False)])
++def test_a_reply_past_the_hold_is_a_held_frame(hold_file, monkeypatch, text, reply_ms, held):
++  if text is not None:
++    hold_file.write_text(text)
++  state, client, log = timed_state(monkeypatch)
++  lan.built(state, None, client, log)
++  ModelStateTest.frames(state, 1)   # an output to hold
++  client.reply_at = reply_ms / 1e3
++  ModelStateTest.frames(state, 1)
++  assert state.held is held
++  assert log.has('reply is waited for') is (text in ('', '30'))
++
++
++def test_a_shadow_frame_with_nothing_to_hold_waits_by_the_same_hold(hold_file, monkeypatch):
++  hold_file.touch()
++  state, client, log = timed_state(monkeypatch)
++  lan.built(state, None, client, log)
++  client.reply_at = 0.040
++  end = state.end
++  monkeypatch.setattr(state, 'end', lambda after_enqueue=None: end(after_enqueue, unused=True))
++  assert ModelStateTest.frames(state, 1) == [None]
++  assert client.holds == [pytest.approx(0.036)]
++
++
++def test_a_pipelined_model_keeps_its_own(hold_file, monkeypatch):
++  hold_file.touch()
++  state, client, log = timed_state(monkeypatch, pipeline=True)
++  lan.built(state, None, client, log)
++  assert state.hold_frame is None and not log.has('reply is waited for')
++
++
++# -- the line on the early warp ----------------------------------------------------
++
++def dialed(rig, **t):
++  """Rig's client as the join sees one on the LAN cable."""
++  rig.client.frame_parts = True
++  rig.client.t = SimpleNamespace(**{'frames_ahead': True, 'on_the_lan_cable': lambda: True, **t})
++  return rig.client
++
++
++def build(rig, client, log, cameras='rig'):
++  """What joining.build does for the early warp: made, and the line."""
++  cameras = rig.cameras if cameras == 'rig' else cameras
++  state = SimpleNamespace(ahead=joining._ahead(cameras, client, rig.warp, (8, 8), log))
++  lan.built(state, cameras, client, log)
++  return state.ahead
++
++
++@pytest.fixture
++def rig(monkeypatch, hold_file):
++  r = Rig(monkeypatch)
++  monkeypatch.setattr(ahead, '_measured', {(r.cameras.main.width, r.cameras.main.height): TIMING})
++  yield r
++  r.close()
++
++
++def test_a_second_build_after_a_leave_warps_early_too(rig):
++  # what outlives a leave (the cameras, the warp, the measured timing) is good
++  # for the next join: nothing was polled for 3 s, then a new AheadWarp
++  log = fakes.RecordingLog()
++  rig.learn()
++  rig.publish(BUFFERS)
++  assert rig.ahead.take(rig.bufs(BUFFERS), rig.transforms, BUFFERS + 1) is not None
++  rig.ahead.stop()    # the demote's, on the frame loop
++  rig.close()         # the join thread's
++  first = rig.ahead
++  rig.ahead = build(rig, dialed(rig), log)
++  assert rig.ahead is not None and rig.ahead is not first
++  n = BUFFERS + 60
++  early = [rig.frame(n + i) for i in range(5)]
++  assert early[0] is None and all(e is not None for e in early[1:])
++  assert log.lines() == ['jetlink: early warp on for this join']
++
++
++@pytest.mark.parametrize('why', ['no cameras', 'frame_parts', 'on the LAN cable, but', 'not on the LAN cable', 'rest of this drive: RowsChanged',
++                                 'could not be made'])
++def test_an_early_warp_that_is_off_says_why_in_a_line(rig, monkeypatch, why):
++  log, client, cameras = fakes.RecordingLog(), dialed(rig), rig.cameras
++  if why == 'no cameras':
++    cameras = None
++  elif why == 'frame_parts':
++    client.frame_parts = False
++  elif 'LAN cable' in why:
++    client = dialed(rig, frames_ahead=False, on_the_lan_cable=lambda: 'but' in why)
++  elif 'RowsChanged' in why:
++    ahead._distrusted[(cameras.main.width, cameras.main.height)] = 'RowsChanged: frame 9'
++  else:
++    monkeypatch.setattr(ahead, 'AheadWarp', mock.Mock(side_effect=RuntimeError('no')))
++  assert build(rig, client, log, cameras) is None
++  lines = [line for line in log.lines() if 'early warp off for this join' in line]
++  assert len(lines) == 1 and why in lines[0]
++
++
++def test_the_line_never_fails_a_build(rig):
++  log, client = fakes.RecordingLog(), dialed(rig, frames_ahead=False, on_the_lan_cable=mock.Mock(side_effect=RuntimeError('gone')))
++  assert build(rig, client, log) is None
++  assert log.has('off for this join: unknown (RuntimeError: gone)')
++
++
++class JoinTest(fakes.OpenpilotTest):
++  """join()'s own build: on a dialed link and nowhere else."""
++
++  def test_only_a_dialed_link_gets_either(self):
++    self.patch(joining, 'SMALL_WARMUP_FRAMES', 0)
++    p = mock.patch.dict(sys.modules, fakes.fake_tinygrad())
++    p.start()
++    self.addCleanup(p.stop)
++    self.patch(link, 'present_early')
++    self.patch(warp, 'Warp')
++    self.patch(self.parts.warps, 'load')
++    self.patch(settings, 'HOLD_FILE', self.tmp / 'jetlink_hold_ms').touch()
++    self.patch(settings, 'STRICT_FILE', self.tmp / 'jetlink_strict').touch()
++    client = mock.Mock(dead=False)
++    self.patch(link, 'open_link', return_value=(client, SimpleNamespace(model_hw=(128, 256))))
++    self.op.engaged = False
++    for mode, hold in (('wifi', 0.036), ('usb', None)):
++      with self.subTest(mode):
++        self.op.set_mode(mode)
++        big = mock.Mock(pipeline=False, hold_frame=None, behind=None)
++        self.patch(joining, 'JetlinkModelState', return_value=big)
++        self.op.log.records.clear()
++        s = joining.join(self.parts, 1928, 1208, fakes.SHAPES[0]()[0])
++        self.addCleanup(lambda s=s: (s.close(), s._thread.join(5)))
++        end = time.monotonic() + 5
++        while s._joined is None and time.monotonic() < end:
++          time.sleep(0.001)
++        s.run({}, {}, {})
++        self.assertIs(s._big, big)
++        self.assertEqual(big.hold_frame, hold)
++        said = [line for line in self.op.log.lines() if 'early warp' in line]
++        self.assertEqual(len(said), 1 if mode == 'wifi' else 0)
+diff --git a/jetlink_repo/tests/openpilot/test_lan_fallback.py b/jetlink_repo/tests/openpilot/test_lan_fallback.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7096cbf388b42b10e07e33f17bc47143a06fd2c2
+--- /dev/null
++++ b/jetlink_repo/tests/openpilot/test_lan_fallback.py
+@@ -0,0 +1,196 @@
++"""
++Copyright (c) 2026-, Zeph Leggett.
++
++This file is part of jetlink and is licensed under the MIT License.
++See the LICENSE file in the root directory for more details.
++
++After large models on a dialed link fall behind twice (lan.FALLBACK_FILE): how
++the ones after them are built, through join() and the frames that decide it.
++"""
++from __future__ import annotations
++
++import sys
++import time
++from types import SimpleNamespace
++from unittest import mock
++
++from jetlink.openpilot import joining, lan, link, model_state, settings, warp
++from tests.openpilot import fakes
++from tests.openpilot.test_joining import FakeModel
++
++SAID = 'pipelined with no early warp for the rest of this drive'
++ONCE = 'fell behind 1 of the 2 times'
++OFF = 'jetlink: early warp off for this join: pipelined after falling behind'
++
++
++class FallbackTest(fakes.OpenpilotTest):
++  def setUp(self):
++    super().setUp()
++    lan.reset()
++    self.addCleanup(lan.reset)
++    self.patch(joining, 'SMALL_WARMUP_FRAMES', 0)
++    for name in ('REJOIN_DELAY_QUICK', 'REJOIN_DELAY', 'LAG_REJOIN_DELAY_MAX'):
++      self.patch(joining, name, 0.0)
++    p = mock.patch.dict(sys.modules, fakes.fake_tinygrad())
++    p.start()
++    self.addCleanup(p.stop)
++    self.patch(link, 'present_early')
++    self.patch(warp, 'Warp')
++    self.patch(self.parts.warps, 'load')
++    self.client = mock.Mock(dead=False)
++    self.patch(link, 'open_link', return_value=(self.client, SimpleNamespace(model_hw=(128, 256))))
++    self.early = mock.Mock()
++    self.ahead = self.patch(joining, '_ahead', return_value=self.early)
++    # the comma's own files: strict there, the fallback's as each test says
++    self.patch(settings, 'HOLD_FILE', self.tmp / 'jetlink_hold_ms')
++    self.strict = self.patch(settings, 'STRICT_FILE', self.tmp / 'jetlink_strict')
++    self.patch(settings, 'PIPELINE_OFF_FILE', self.tmp / 'jetlink_pipeline_off').touch()
++    self.switch = self.patch(lan, 'FALLBACK_FILE', self.tmp / 'jetlink_behind_pipeline')
++    self.strict.touch()
++    self.op.engaged = False
++    # every large model built, and what it was built with
++    self.built = []
++    self.patch(joining, 'JetlinkModelState', side_effect=self._model)
++
++  def _model(self, client, spec, warp, *, rules, pipeline, **kwargs):
++    big = FakeModel('big', chestnut=True, client=client)
++    big.rules, big.pipeline, big.ahead, big.hold_frame = rules, pipeline, None, None
++    big.prepare = lambda *args: None
++    big.send = lambda *args: None
++    big.end = lambda *args, **kw: {'from': 'big'}
++    self.built.append(big)
++    return big
++
++  def join(self, mode='wifi'):
++    self.op.set_mode(mode)
++    s = joining.join(self.parts, 1928, 1208, fakes.SHAPES[0]()[0])
++    self.addCleanup(lambda: (s.close(), s._thread.join(5)))
++    self.next_build(s)
++    return s
++
++  def next_build(self, s):
++    """Frames until the next large model is built."""
++    count, end = len(self.built), time.monotonic() + 5
++    while len(self.built) == count and time.monotonic() < end:
++      s.run({}, {}, {})
++      time.sleep(0.001)
++    self.assertEqual(len(self.built), count + 1, 'never built again')
++    return self.built[-1]
++
++  def fall_behind(self, s, why='held 5 frames in a row'):
++    self.built[-1].behind = why
++    s.run({}, {}, {})
++
++  def assert_as_before(self, big):
++    self.assertEqual((big.rules, big.pipeline), (None, False))
++    self.assertIs(big.ahead, self.early)
++
++  def assert_fallen_back(self, big):
++    self.assertIs(big.rules, model_state.WIFI)
++    self.assertIs(big.pipeline, True)
++    self.assertIsNone(big.ahead)
++
++  def lines(self, text):
++    return [line for line in self.op.log.lines('warning') if text in line]
++
++  def test_without_the_switch_the_next_is_built_as_the_first(self):
++    s = self.join()
++    self.assert_as_before(self.built[0])
++    for _ in range(3):
++      self.fall_behind(s)
++      self.assert_as_before(self.next_build(s))
++    self.assertEqual(self.lines(SAID) + self.lines(ONCE) + self.lines(OFF), [])
++
++  def test_those_without_the_switch_are_not_counted(self):
++    s = self.join()
++    self.fall_behind(s)
++    self.next_build(s)
++    self.switch.touch()
++    self.fall_behind(s)
++    self.assertEqual((len(self.lines(ONCE)), self.lines(SAID)), (1, []))
++    self.assert_as_before(self.next_build(s))
++
++  def test_once_is_said_and_changes_nothing(self):
++    self.switch.touch()
++    s = self.join()
++    self.fall_behind(s)
++    self.assertEqual((len(self.lines(ONCE)), self.lines(SAID)), (1, []))
++    self.assert_as_before(self.next_build(s))
++    self.assertEqual(self.lines(OFF), [])
++    lan.reset()   # the count with it: the next is a first again
++    self.fall_behind(s)
++    self.assertFalse(lan.fallen_back())
++
++  def test_twice_and_every_later_one_is_built_as_over_wifi(self):
++    self.switch.touch()
++    s = self.join()
++    self.fall_behind(s)
++    self.assert_as_before(self.next_build(s))
++    self.fall_behind(s)
++    self.assertEqual(self.lines(SAID), ['jetlink: large model held 5 frames in a row, ' + SAID])
++    self.ahead.reset_mock()
++    self.switch.unlink()   # recorded already: nothing to undo
++    self.assert_fallen_back(self.next_build(s))
++    self.assertEqual(self.lines(OFF), [OFF])
++    # and after that one falls behind in turn, still, said no more than once
++    self.fall_behind(s)
++    self.assert_fallen_back(self.next_build(s))
++    self.ahead.assert_not_called()
++    self.assertEqual(len(self.lines(SAID)), 1)
++
++  def test_one_that_falls_behind_in_its_proof_behind_the_small_model_counts(self):
++    self.switch.touch()
++    self.op.engaged = True
++    self.op.set_mode('wifi')
++    s = joining.join(self.parts, 1928, 1208, fakes.SHAPES[0]()[0])
++    self.addCleanup(lambda: (s.close(), s._thread.join(5)))
++    s.v_ego, s.steer_deg = 20.0, 0.0
++    self.next_build(s)
++    self.assertIsNotNone(s._shadow)
++    self.fall_behind(s, 'held frame 7 of the first 20')
++    self.assert_as_before(self.next_build(s))
++    self.fall_behind(s, 'held frame 7 of the first 20')
++    self.assertEqual(len(self.lines(SAID)), 1)
++    self.assert_fallen_back(self.next_build(s))
++
++  def test_a_pipelined_one_falling_behind_changes_nothing(self):
++    self.switch.touch()
++    self.strict.unlink()
++    settings.PIPELINE_OFF_FILE.unlink()
++    s = self.join()
++    for _ in range(3):
++      self.assertTrue(self.built[-1].pipeline)
++      self.fall_behind(s)
++      self.assertIs(self.next_build(s).ahead, self.early)
++    self.assertFalse(lan.fallen_back())
++    self.assertEqual(self.lines(SAID) + self.lines(ONCE), [])
++
++  def test_a_lost_link_a_bad_output_and_dropped_frames_are_not_it(self):
++    self.switch.touch()
++    s = self.join()
++    for error in (RuntimeError('link gone'), joining.P.NotFinite('frame 3')):
++      self.built[-1].raises = error
++      s.run({}, {}, {})
++      self.assert_as_before(self.next_build(s))
++    s.frame_drop_ratio = joining.DROP_LIMIT * 2
++    s.run({}, {}, {})
++    s.frame_drop_ratio = 0.0
++    self.assertIsNone(s._big)
++    self.assert_as_before(self.next_build(s))
++    self.assertFalse(lan.fallen_back())
++    self.assertEqual(self.lines(ONCE), [])
++
++  def test_the_usb_cable_is_never_affected(self):
++    self.switch.touch()
++    s = self.join('usb')
++    for _ in range(3):
++      self.fall_behind(s)
++      self.assert_as_before(self.next_build(s))
++    self.assertEqual(self.lines(ONCE) + self.lines(SAID), [])
++    # not even by those recorded on a dialed link
++    for _ in range(lan.FALLBACK_AFTER):
++      lan.fell_behind(SimpleNamespace(behind='held'), True, self.op.log)
++    self.assertTrue(lan.fallen_back())
++    self.fall_behind(s)
++    self.assert_as_before(self.next_build(s))
++    self.assertEqual(self.lines(OFF), [])
+diff --git a/jetlink_repo/tests/test_yielding_vipc.py b/jetlink_repo/tests/test_yielding_vipc.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4fd99473bdadf2176822c86259bb837c18a3d123
+--- /dev/null
++++ b/jetlink_repo/tests/test_yielding_vipc.py
+@@ -0,0 +1,171 @@
++"""
++Copyright (c) 2026-, Zeph Leggett.
++
++This file is part of jetlink and is licensed under the MIT License.
++See the LICENSE file in the root directory for more details.
++
++modeld's wait for a camera frame (sunnypilot/modeld_v2/yielding_vipc.py). Here
++and not beside it: the conftests over there import openpilot. Loaded by its
++path, over a fake client and a clock that only moves when something sleeps.
++"""
++import importlib.util
++from pathlib import Path
++
++import pytest
++
++SOURCE = Path(__file__).resolve().parents[2] / 'sunnypilot' / 'modeld_v2' / 'yielding_vipc.py'
++if not SOURCE.exists():
++  pytest.skip('no qmpilot checkout around this one', allow_module_level=True)
++spec = importlib.util.spec_from_file_location('yielding_vipc', SOURCE)
++yv = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(yv)
++
++
++class Rig:
++  """A camera publishing at `frames` (s), and what recv() did about it."""
++
++  def __init__(self, frames, late=0.0):
++    self.t, self.frames, self.late = 0.0, list(frames), late
++    self.sleeps, self.looks = [], []
++
++  width = 1344
++
++  def recv(self, timeout_ms=100):
++    self.looks.append((self.t, timeout_ms))
++    return self.frames.pop(0) if self.frames and self.frames[0] <= self.t + 1e-9 else None
++
++  def clock(self):
++    return self.t
++
++  def sleep(self, s):
++    self.sleeps.append(s)
++    self.t += s + (self.late if s > yv.POLL else 0.0)
++
++  def clear(self):
++    self.sleeps, self.looks = [], []
++
++
++@pytest.fixture
++def make(tmp_path, monkeypatch):
++  def _make(frames, on=True, **kw):
++    switch = tmp_path / 'jetlink_frame_sleep'
++    if on:
++      switch.touch()
++    monkeypatch.setattr(yv, 'FRAME_SLEEP_FILE', str(switch))
++    rig = Rig(frames, **kw)
++    return rig, yv.YieldingVipc(rig, clock=rig.clock, sleep=rig.sleep)
++  return _make
++
++
++def seen(rig, vipc, work=0.010):
++  """One frame waited for, then modeld's own work on it."""
++  assert vipc.recv() is not None
++  rig.t += work
++  rig.clear()
++
++
++def test_a_frame_already_there_is_returned_without_a_sleep(make):
++  rig, vipc = make([0.010, 0.060])
++  seen(rig, vipc, work=0.055)
++  assert vipc.recv() == 0.060
++  assert rig.sleeps == [] and len(rig.looks) == 1
++  assert vipc.width == 1344   # everything else is the client's
++
++
++def test_one_long_sleep_then_a_few_looks(make):
++  rig, vipc = make([0.010, 0.060])
++  seen(rig, vipc)
++  assert vipc.recv() == 0.060
++  assert rig.sleeps[0] > 0.030 and set(rig.sleeps[1:]) == {yv.POLL}
++  assert len(rig.sleeps) <= 9
++  assert rig.t - 0.060 <= yv.POLL + 1e-9
++  assert all(timeout == 0 for _, timeout in rig.looks)
++
++
++def test_every_frame_of_a_steady_camera_is_met_on_time(make):
++  frames = [0.010 + 0.050 * i for i in range(200)]
++  rig, vipc = make(frames)
++  seen(rig, vipc)
++  for due in frames[1:200]:
++    assert vipc.recv() == due
++    assert rig.t - due <= yv.POLL + 1e-9
++    rig.t += 0.009
++
++
++def test_no_sleep_past_the_timeout(make):
++  rig, vipc = make([0.010, 0.060])
++  seen(rig, vipc)
++  started = rig.t
++  assert vipc.recv(timeout_ms=10) is None
++  assert rig.t == pytest.approx(started + 0.010)
++  # and the prediction stands for the next call
++  rig.clear()
++  assert vipc.recv() == 0.060
++  assert rig.t - 0.060 <= yv.POLL + 1e-9
++
++
++def test_a_late_or_dropped_frame_is_polled_for(make):
++  rig, vipc = make([0.010, 0.075, 0.125])
++  seen(rig, vipc)
++  assert vipc.recv() == 0.075
++  assert sum(s > yv.POLL for s in rig.sleeps) == 1 and rig.t - 0.075 <= yv.POLL + 1e-9
++  # already past the time it was due: polled from the start
++  rig, vipc = make([0.010, 0.110])
++  seen(rig, vipc, work=0.055)
++  assert vipc.recv() == 0.110
++  assert set(rig.sleeps) == {yv.POLL}
++
++
++def test_a_frame_that_waited_says_nothing_of_when_the_next_is_due(make):
++  # modeld came 9 ms late for the second: a sleep counted from then would be 6 ms late for the third
++  rig, vipc = make([0.010, 0.060, 0.110])
++  seen(rig, vipc, work=0.059)
++  assert vipc.recv() == 0.060
++  rig.t += 0.010
++  assert vipc.recv() == 0.110
++  assert rig.t - 0.110 <= yv.POLL + 1e-9
++  assert set(rig.sleeps) == {yv.POLL}
++
++
++def test_a_sleep_that_ends_late_does_not_add_up(make):
++  frames = [0.010 + 0.050 * i for i in range(50)]
++  rig, vipc = make(frames, late=0.005)
++  seen(rig, vipc)
++  for due in frames[1:]:
++    assert vipc.recv() == due
++    assert rig.t - due <= 0.0025
++    rig.t += 0.009
++
++
++def test_the_first_frame_and_one_after_a_timeout_are_polled_for(make):
++  rig, vipc = make([0.120])
++  assert vipc.recv() is None
++  assert vipc.recv() == 0.120
++  assert set(rig.sleeps) == {yv.POLL}
++
++
++class Before:
++  """The class as modeld.py had it."""
++
++  def __init__(self, client, clock, sleep):
++    self._client, self._clock, self._sleep = client, clock, sleep
++
++  def recv(self, timeout_ms=100):
++    end = self._clock() + timeout_ms / 1e3
++    while True:
++      buf = self._client.recv(0)
++      if buf is not None or self._clock() >= end:
++        return buf
++      self._sleep(0.0005)
++
++
++def test_without_the_switch_it_is_the_polling_it_was(make):
++  frames = [0.010, 0.060, 0.113, 0.160, 0.310]
++  rig, vipc = make(frames, on=False)
++  old = Rig(frames)
++  before = Before(old, old.clock, old.sleep)
++  for timeout, work in ((100, 0.010), (100, 0.055), (10, 0.0), (100, 0.01), (100, 0.0), (100, 0.0), (100, 0.0)):
++    assert vipc.recv(timeout) == before.recv(timeout)
++    rig.t += work
++    old.t += work
++  assert rig.looks == old.looks and rig.sleeps == old.sleeps
 diff --git a/sunnypilot/jetlink_adapter/__init__.py b/sunnypilot/jetlink_adapter/__init__.py
-index cf5ff1b..84e9b85 100644
+index cf5ff1b3828bf889134f4d46fd1e3ccd9058f065..84e9b857090cdbb3354126b1a6d61a5e15395277 100644
 --- a/sunnypilot/jetlink_adapter/__init__.py
 +++ b/sunnypilot/jetlink_adapter/__init__.py
 @@ -129,6 +129,26 @@ def adapter_class():
@@ -156,41 +967,87 @@ index cf5ff1b..84e9b85 100644
        return warp_path(cam_w, cam_h, model_w, model_h)
  
 diff --git a/sunnypilot/modeld_v2/modeld.py b/sunnypilot/modeld_v2/modeld.py
-index 5aacb3a..b1ddf11 100755
+index 5aacb3a2fde74016b645c6889a1690685e15adb5..b7639bd42f3d55a1f6274171ed4aefd023f03e1e 100755
 --- a/sunnypilot/modeld_v2/modeld.py
 +++ b/sunnypilot/modeld_v2/modeld.py
-@@ -580,6 +580,23 @@ def _enable_chestnut_realtime() -> None:
-   config_realtime_process(7, 54)
+@@ -43,6 +43,7 @@ from openpilot.sunnypilot.modeld_v2.constants import Plan
+ from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants
+ from openpilot.sunnypilot.modeld_v2.camera_offset_helper import CameraOffsetHelper
+ from openpilot.sunnypilot.modeld_v2.light_frame import get_light_warp_matrix
++from openpilot.sunnypilot.modeld_v2.yielding_vipc import YieldingVipc
  
- 
-+class _YieldingVipc:
-+  """A VisionIpcClient whose recv lets other threads run while it waits (see main)."""
-+  def __init__(self, client):
-+    self._client = client
-+
-+  def __getattr__(self, name):
-+    return getattr(self._client, name)
-+
-+  def recv(self, timeout_ms=100):
-+    end = time.monotonic() + timeout_ms / 1e3
-+    while True:
-+      buf = self._client.recv(0)
-+      if buf is not None or time.monotonic() >= end:
-+        return buf
-+      time.sleep(0.0005)
-+
-+
- def main(demo=False):
-   cloudlog.warning("modeld init")
- 
-@@ -609,6 +626,10 @@ def main(demo=False):
+ from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
+ from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
+@@ -609,6 +610,10 @@ def main(demo=False):
    vipc_client_main_stream = VisionStreamType.VISION_STREAM_WIDE_ROAD if main_wide_camera else VisionStreamType.VISION_STREAM_ROAD
    vipc_client_main = VisionIpcClient("camerad", vipc_client_main_stream, True)
    vipc_client_extra = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_WIDE_ROAD, False)
 +  if os.path.exists('/data/jetlink_lan_ahead'):
 +    # jetlink early warp over the LAN cable: msgq's recv keeps the GIL while it waits for a frame,
 +    # which stalls jetlink's early-warp thread until the publish. Wait in short steps instead.
-+    vipc_client_main, vipc_client_extra = _YieldingVipc(vipc_client_main), _YieldingVipc(vipc_client_extra)
++    vipc_client_main, vipc_client_extra = YieldingVipc(vipc_client_main), YieldingVipc(vipc_client_extra)
    cloudlog.warning(f"vision stream set up, main_wide_camera: {main_wide_camera}, use_extra_client: {use_extra_client}")
  
    while not vipc_client_main.connect(False):
+diff --git a/sunnypilot/modeld_v2/yielding_vipc.py b/sunnypilot/modeld_v2/yielding_vipc.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..be69c9f731b3e31a8708ab7d567fe8e58eb75090
+--- /dev/null
++++ b/sunnypilot/modeld_v2/yielding_vipc.py
+@@ -0,0 +1,56 @@
++"""
++Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
++
++This file is part of sunnypilot and is licensed under the MIT License.
++See the LICENSE.md file in the root directory for more details.
++
++modeld's wait for a camera frame, in steps that let its other threads run.
++The standard library only, so it can be tested off the device.
++"""
++import os
++import time
++
++# present: sleep until just before the frame is due rather than poll all the way.
++# Read once, as modeld starts
++FRAME_SLEEP_FILE = '/data/jetlink_frame_sleep'
++# between two looks for a frame (s)
++POLL = 0.0005
++# the cameras are hardware-timed at 20 Hz
++PERIOD = 0.05
++# how long before the frame is due the sleep ends: an idle core takes up to ~1 ms to wake
++GUARD = 0.003
++
++
++class YieldingVipc:
++  """A VisionIpcClient whose recv lets other threads run while it waits (see modeld's main)."""
++
++  def __init__(self, client, clock=time.monotonic, sleep=time.sleep):
++    self._client = client
++    self._clock = clock
++    self._sleep = sleep
++    self._frame_sleep = os.path.exists(FRAME_SLEEP_FILE)
++    # The last look that came back empty before the last frame did: no later than
++    # that frame's arrival, so what is predicted from it is never late. None when
++    # the frame was there already, which says nothing of when it came
++    self._arrived: float | None = None
++
++  def __getattr__(self, name):
++    return getattr(self._client, name)
++
++  def recv(self, timeout_ms=100):
++    end = self._clock() + timeout_ms / 1e3
++    empty_at = None
++    while True:
++      buf = self._client.recv(0)
++      if buf is not None:
++        self._arrived = empty_at
++        return buf
++      now = self._clock()
++      if now >= end:
++        return None
++      wait = POLL
++      if self._frame_sleep and empty_at is None and self._arrived is not None:
++        # once a call; a frame already due (late or dropped) is polled for
++        wait = max(POLL, min(self._arrived + PERIOD - GUARD, end) - now)
++      empty_at = now
++      self._sleep(wait)
